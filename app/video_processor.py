@@ -5,7 +5,10 @@ import telebot
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 from yt_dlp import YoutubeDL
+from yt_dlp.networking.impersonate import ImpersonateTarget
 from stats import track_url_success, track_url_failed
+
+REDDIT_HOSTS = ("reddit.com", "redd.it")
 
 
 @dataclass
@@ -21,22 +24,54 @@ class Video:
         self.download_path = os.path.join(self.download_folder, self.filename) + "." + self.format
 
 
+def is_reddit_url(url):
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in REDDIT_HOSTS)
+
+
+def build_ydl_opts(video):
+    ydl_opts = {
+        'format': video.format,
+        'outtmpl': video.download_path,
+        'cookiefile': '/app/cookies.txt',
+    }
+    if is_reddit_url(video.url):
+        # Reddit's network security blocks non-browser TLS fingerprints, even with a
+        # logged-in reddit_session cookie, so impersonate Chrome via curl_cffi.
+        ydl_opts['impersonate'] = ImpersonateTarget.from_str('chrome')
+        # Reddit serves audio as a separate stream; merge it with ffmpeg.
+        ydl_opts['format'] = 'bv*+ba/b'
+        ydl_opts['merge_output_format'] = video.format
+        # Mod-removed posts have no formats; let download_video fall back instead of raising.
+        ydl_opts['ignore_no_formats_error'] = True
+    return ydl_opts
+
+
+def reddit_fallback_url(video_info):
+    # Removed posts lose their media metadata, but the v.redd.it files stay public.
+    # yt-dlp then returns the v.redd.it id as the info "id".
+    return f"https://v.redd.it/{video_info['id']}/HLSPlaylist.m3u8"
+
+
 def download_video(video):
     try:
-        ydl_opts = {
-            'format': video.format,
-            'outtmpl': video.download_path,
-            'cookiefile': '/app/cookies.txt',
-        }
+        ydl_opts = build_ydl_opts(video)
 
         with YoutubeDL(ydl_opts) as ydl:
-            video_info = ydl.extract_info(video.url, download=False)
-            ydl.download(video.url)
+            url = video.url
+            video_info = ydl.extract_info(url, download=False)
+            if (is_reddit_url(url) and video_info.get("_type", "video") == "video"
+                    and not video_info.get("formats")):
+                url = reddit_fallback_url(video_info)
+                log.info(f"No formats for {video.url}, falling back to {url}")
+                video_info = ydl.extract_info(url, download=False)
+            ydl.download(url)
         return {
             "status": "success",
             "width": video_info["width"],
             "height": video_info["height"],
-            "duration": video_info["duration"],
+            # HLS playlists (Reddit fallback) don't report a duration
+            "duration": video_info.get("duration"),
         }
     except Exception as e:
         log.error(f"Failed to download video from {video.url}. Error: {e}")
